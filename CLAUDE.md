@@ -33,8 +33,9 @@ and don't over-engineer.
   list, so a missing file fails there.
 - `follow-scroll.js` is inlined into the phone page and `/transcript` by `ws-server.js`, not
   served on its own. Any route that serves `audience.html` must send `AUDIENCE_PAGE`.
-- The older `*.md` guides in this folder are out of date (placeholder domains, port 8080).
-  The live server uses port 3000.
+- `README.md` describes the app, its settings and the deploy. Keep it accurate when changing those.
+  The live server uses port 3000 (8080 is only the local default).
+- Node.js 26 in the `Dockerfile` and the workflow; keep the two the same.
 - Check changes on the real pages before calling them done (see the `check-captions` skill).
 
 ## Windows notes
