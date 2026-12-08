@@ -12,16 +12,28 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 18 # same as the Docker image
+          node-version: 26 # same as the Docker image
           cache: npm
       - run: npm ci
       - name: Unit tests
         run: npm test
       - name: Pages load without errors
         run: npm run smoke
+      # The server builds this same image on deploy: check it builds and the app starts in it
+      - name: Docker image builds and starts
+        run: |
+          docker build -t captions-check .
+          docker run -d --name captions-check -p 3000:3000 captions-check
+          for i in $(seq 1 20); do
+            if curl -fsS -o /dev/null http://localhost:3000/; then
+              echo "App answered inside the image"; docker logs captions-check | tail -5; exit 0
+            fi
+            sleep 1
+          done
+          echo "App did not answer inside the image"; docker logs captions-check; exit 1
 
   deploy:
     needs: check
