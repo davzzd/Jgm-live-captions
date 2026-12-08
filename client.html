@@ -2771,8 +2771,10 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
     /**
      * Start recording from microphone or tab audio
      */
-    async function startRecording() {
-      if (captureState !== 'idle') return;
+    // options.quiet: no alert on failure (automatic mic reopen). Returns true once recording.
+    async function startRecording(options) {
+      const quiet = !!(options && options.quiet === true); // a click passes an Event here
+      if (captureState !== 'idle') return false;
       const gen = ++captureGen;
       const stillMine = () => gen === captureGen;
       captureState = 'starting';
@@ -2786,12 +2788,12 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
 
       try {
         g.stream = await acquireStream(audioSource.value);
-        if (!stillMine()) { await teardownGraph(g); return; }
+        if (!stillMine()) { await teardownGraph(g); return false; }
 
         const graph = await createCaptureGraph(g.stream);
         g.context = graph.context;
         g.source = graph.source;
-        if (!stillMine()) { await teardownGraph(g); return; }
+        if (!stillMine()) { await teardownGraph(g); return false; }
 
         if (g.context.state === 'suspended') {
           await g.context.resume();
@@ -2821,7 +2823,7 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
           buildScriptProcessorPath(g, chunkSize);
           g.path = 'scriptprocessor';
         }
-        if (!stillMine()) { await teardownGraph(g); return; }
+        if (!stillMine()) { await teardownGraph(g); return false; }
 
         // Publish: from here on this is the live graph
         mediaStream = g.stream;
@@ -2838,20 +2840,23 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
         acceptingAudio = true;
         isRecording = true;
         captureState = 'recording';
+        watchMicTrack(g.stream);
         updateCaptureStatus();
         updateVisualization();
-        audioFlow.ticker = setInterval(renderAudioFlow, 1000);
+        audioFlow.ticker = setInterval(() => { checkMicHealth(); renderAudioFlow(); }, 1000);
         renderAudioFlow();
+        return true;
       } catch (error) {
         await teardownGraph(g);
-        if (!stillMine()) return;
+        if (!stillMine()) return false;
         console.error('❌ Error starting recording:', error);
         captureState = 'idle';
         isRecording = false;
         startBtn.disabled = !(ws && ws.readyState === WebSocket.OPEN);
         stopBtn.disabled = true;
         updateStatus('Error: ' + error.message, '');
-        alert('Failed to start audio capture: ' + error.message);
+        if (!quiet) alert('Failed to start audio capture: ' + error.message);
+        return false;
       }
     }
 
@@ -2959,6 +2964,133 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
       await teardownGraph(g);
     }
 
+    // ----- mic health -----
+    // A mic that dies mid-service doesn't stop the page: the audio graph keeps running and sends
+    // silence, so translation stops with nothing on screen but a flat line. Chrome ends the track
+    // (after ~15 s without input) or marks it muted when the device stops delivering audio, and a
+    // live mixer feed is never exactly zero. Any of these reopens the mic, the same as pressing
+    // Stop Recording then Start Recording; Soniox stays connected. Tab audio can only be re-picked
+    // by hand, and a paused tab is genuinely silent, so for tab audio this only warns.
+    const MIC_SILENT_SECONDS = 5;       // exact digital silence for this long = dead input
+    const MIC_MUTED_SECONDS = 3;        // track muted for this long = reopen
+    const MIC_RETRY_MS = 3000;          // mic missing (unplugged): try again this often
+    const MIC_MAX_REOPENS = 3;          // reopened this many times without hearing sound: stop, just warn
+    const micHealth = {
+      silentTicks: 0, mutedSince: 0, reopens: 0, heardSound: false,
+      recovering: false, attempt: 0, retryTimer: null,
+      alert: '', note: '', noteUntil: 0
+    };
+
+    function watchMicTrack(stream) {
+      const track = stream.getAudioTracks()[0];
+      micHealth.silentTicks = 0;
+      micHealth.heardSound = false;
+      micHealth.mutedSince = track && track.muted ? Date.now() : 0;
+      if (!track) return;
+      const live = () => mediaStream === stream && captureState === 'recording';
+      track.addEventListener('ended', () => { if (live()) onMicProblem('ended'); });
+      track.addEventListener('mute', () => { if (live()) { micHealth.mutedSince = Date.now(); renderAudioFlow(); } });
+      track.addEventListener('unmute', () => { if (live()) { micHealth.mutedSince = 0; renderAudioFlow(); } });
+    }
+
+    // Runs every second while recording
+    function checkMicHealth() {
+      if (captureState !== 'recording' || micHealth.recovering || !analyser) return;
+      const track = mediaStream && mediaStream.getAudioTracks()[0];
+      if (track && track.readyState === 'ended') { onMicProblem('ended'); return; }
+      if (micHealth.mutedSince && Date.now() - micHealth.mutedSince >= MIC_MUTED_SECONDS * 1000) {
+        onMicProblem('muted');
+        return;
+      }
+      if (audioSource.value === 'tab') return; // a paused tab is silent on purpose
+
+      // Silent = every sample sent in the last second was exactly zero (or nothing was sent).
+      // Even a quiet mixer channel has more noise than one 16-bit step.
+      const silent = !micHealth.heardSound;
+      micHealth.heardSound = false;
+      if (!silent) {
+        // Real sound: the mic works, so any earlier warning and reopen count no longer apply
+        micHealth.silentTicks = 0;
+        micHealth.reopens = 0;
+        if (micHealth.alert && !micHealth.recovering) micHealth.alert = '';
+        return;
+      }
+      micHealth.silentTicks++;
+      if (micHealth.silentTicks >= MIC_SILENT_SECONDS) onMicProblem('silent');
+    }
+
+    async function onMicProblem(reason) {
+      if (captureState !== 'recording' || micHealth.recovering) return;
+      const what = {
+        ended: 'Mic disconnected',
+        muted: 'Mic stopped sending audio',
+        silent: 'Mic is completely silent'
+      }[reason];
+      if (audioSource.value === 'tab') {
+        if (!micHealth.alert) {
+          micHealth.alert = `Tab audio stopped: press Stop Recording, then Start Recording and pick the tab again`;
+          reportMicEvent(`Tab audio stopped (${reason}); needs Start Recording by hand`);
+        }
+        renderAudioFlow();
+        return;
+      }
+      if (micHealth.reopens >= MIC_MAX_REOPENS) {
+        // e.g. muted in Windows or a muted mixer: reopening again won't help
+        if (!micHealth.alert) {
+          micHealth.alert = `${what}, even after ${MIC_MAX_REOPENS} automatic reconnects: check the cable, USB, mixer and Windows mic mute`;
+          reportMicEvent(`${what} (${reason}) after ${MIC_MAX_REOPENS} automatic reopens; stopped retrying`);
+        }
+        renderAudioFlow();
+        return;
+      }
+      micHealth.recovering = true;
+      micHealth.attempt = 0;
+      micHealth.reopens++;
+      reportMicEvent(`${what} (${reason}); reopening it automatically`);
+      await reopenMic(what);
+    }
+
+    async function reopenMic(what) {
+      micHealth.retryTimer = null;
+      if (!micHealth.recovering) return;
+      micHealth.attempt++;
+      micHealth.alert = `${what}: reconnecting${micHealth.attempt > 1 ? ` (try ${micHealth.attempt})` : ''}…`;
+      renderAudioFlow();
+      if (captureState === 'recording') await stopRecording();
+      if (!micHealth.recovering) return; // Stop or Start pressed meanwhile
+      const ok = await startRecording({ quiet: true });
+      if (!micHealth.recovering) return;
+      if (ok) {
+        micHealth.recovering = false;
+        micHealth.alert = '';
+        micHealth.note = `mic reconnected automatically at ${new Date().toLocaleTimeString()}`;
+        micHealth.noteUntil = Date.now() + 10 * 60 * 1000;
+        reportMicEvent(`Mic reopened (try ${micHealth.attempt})`);
+      } else {
+        micHealth.alert = `${what}: mic not available, retrying every ${MIC_RETRY_MS / 1000} s. Check the cable or USB.`;
+        if (micHealth.attempt === 1) reportMicEvent('Could not reopen the mic yet; retrying');
+        micHealth.retryTimer = setTimeout(() => reopenMic(what), MIC_RETRY_MS);
+      }
+      renderAudioFlow();
+    }
+
+    // Pressing Start or Stop by hand takes over from any automatic reopen
+    function cancelMicRecovery() {
+      if (micHealth.retryTimer) clearTimeout(micHealth.retryTimer);
+      micHealth.retryTimer = null;
+      micHealth.recovering = false;
+      micHealth.alert = '';
+      micHealth.reopens = 0;
+    }
+
+    // Shows up in the server log (/logs), so a bad Sunday can be read back afterwards
+    function reportMicEvent(message) {
+      console.warn('🎤 ' + message);
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'admin_event', message }));
+      } catch (e) { /* ignore */ }
+    }
+
     // ----- sending -----
 
     function canSendNow() {
@@ -2979,6 +3111,13 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
      * Send one PCM chunk, or hold it (up to 10 s) while the socket is down or backed up.
      */
     function sendPcm(buffer) {
+      // Mic health: any non-zero sample means real sound reached this point (checked once a second)
+      if (!micHealth.heardSound) {
+        const samples = new Int16Array(buffer);
+        for (let i = 0; i < samples.length; i++) {
+          if (samples[i] !== 0) { micHealth.heardSound = true; break; }
+        }
+      }
       if (catchup.chunks.length === 0 && canSendNow()) {
         rawSend(buffer);
         return;
@@ -3077,6 +3216,19 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
         }
       }
       if (audioFlow.droppedBytes > 0) extras.push(`dropped ${seconds(audioFlow.droppedBytes)} s`);
+
+      // Mic problems come first: the byte rate looks healthy even when it is all silence
+      if (micHealth.alert) {
+        text = micHealth.alert;
+        level = 'warn';
+      } else if (isRecording && micHealth.mutedSince) {
+        text = 'Mic stopped sending audio';
+        level = 'warn';
+      } else if (isRecording && micHealth.silentTicks >= 2) {
+        text = 'Mic is completely silent';
+        level = 'warn';
+      }
+      if (micHealth.note && Date.now() < micHealth.noteUntil) extras.push(micHealth.note);
 
       audioFlowText.textContent = text;
       audioFlowExtra.textContent = extras.join(' · ');
@@ -3726,8 +3878,8 @@ if (typeof AudioWorkletProcessor !== 'undefined') {
     });
 
     // Event listeners
-    startBtn.addEventListener('click', startRecording);
-    stopBtn.addEventListener('click', stopRecording);
+    startBtn.addEventListener('click', () => { cancelMicRecovery(); startRecording(); });
+    stopBtn.addEventListener('click', () => { cancelMicRecovery(); stopRecording(); });
     clearBtn.addEventListener('click', clearCaptions);
     refreshDevicesBtn.addEventListener('click', loadAudioDevices);
 

@@ -3731,6 +3731,9 @@ wssClients.on('connection', (ws) => {
             }));
           }
         });
+      } else if (data.type === 'admin_event') {
+        // Something the admin page noticed itself, e.g. the mic dropping and being reopened
+        console.log(`🎤 Admin page: ${String(data.message || '').slice(0, 200)}`);
       } else if (data.type === 'clear') {
         // Clear captions on all display clients
         console.log('🧹 Clearing captions on all displays');
